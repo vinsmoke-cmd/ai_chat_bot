@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 import telebot
 from telebot import types
 import requests
-from flask import Flask
+from flask import Flask, Response
 import edge_tts
 from g4f.client import Client
 from g4f.Provider import IterListProvider
@@ -1367,6 +1367,201 @@ def home():
     return "Бот работает!"
 
 
+MUSIC_PAGE = r"""<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>programmer.py music</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#2c2a50; --bg-deep:#201e3d; --line:#4a4778; --gold:#f2c43d;
+  --cream:#efe3b8; --muted:#a09dc8;
+  --serif:"Cormorant Garamond",Georgia,serif;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--cream);font-family:var(--sans);min-height:100vh;padding-bottom:130px}
+header{display:flex;flex-direction:column;align-items:center;padding:28px 16px 8px}
+.brand{font-family:var(--serif);font-size:2.2rem;font-weight:600;color:var(--gold);line-height:1}
+.slogan{font-family:var(--serif);font-size:1.1rem;color:var(--muted);margin-top:6px}
+form{display:flex;gap:8px;width:min(620px,92vw);margin:18px auto 6px}
+input{flex:1;min-width:0;background:var(--bg-deep);border:1px solid var(--line);border-radius:999px;color:var(--cream);font:inherit;font-size:1rem;padding:12px 20px}
+input::placeholder{color:var(--muted)}
+button{font:inherit;cursor:pointer}
+.go{background:var(--gold);color:var(--bg-deep);border:0;border-radius:999px;padding:0 24px;font-weight:600}
+:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+#status{text-align:center;color:var(--muted);min-height:1.5em;margin:10px 16px}
+main{width:min(760px,94vw);margin:0 auto}
+.track{display:grid;grid-template-columns:56px 1fr auto;gap:14px;align-items:center;width:100%;text-align:left;background:none;border:0;border-bottom:1px solid var(--line);color:inherit;padding:10px 8px}
+.track:hover{background:rgba(255,255,255,.04)}
+.track.now{background:rgba(242,196,61,.1)}
+.track.now .t{color:var(--gold)}
+.cover{width:56px;height:56px;border-radius:6px;background:var(--bg-deep) center/cover}
+.t{font-family:var(--serif);font-size:1.3rem;font-weight:600;line-height:1.15}
+.a{color:var(--muted);font-size:.9rem;margin-top:2px}
+.d{color:var(--muted);font-size:.85rem;font-variant-numeric:tabular-nums}
+footer{position:fixed;left:0;right:0;bottom:0;background:var(--bg-deep);border-top:1px solid var(--line);padding:12px 16px calc(12px + env(safe-area-inset-bottom,0px))}
+.bar{width:min(760px,100%);margin:0 auto;display:grid;grid-template-columns:auto 1fr;gap:14px;align-items:center}
+.ctl{display:flex;gap:6px;align-items:center}
+.ctl button{background:none;border:1px solid var(--line);color:var(--cream);width:40px;height:40px;border-radius:50%;font-size:1rem}
+.ctl button.main{background:var(--gold);border-color:var(--gold);color:var(--bg-deep);width:46px;height:46px}
+.info{min-width:0}
+#now{font-family:var(--serif);font-size:1.15rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.seek{display:flex;gap:10px;align-items:center;color:var(--muted);font-size:.8rem;font-variant-numeric:tabular-nums}
+#seek{flex:1;min-width:0;padding:0;accent-color:var(--gold)}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">programmer.py</div>
+  <div class="slogan">Твой код оживляет мечты</div>
+  <form id="f">
+    <input id="q" type="search" placeholder="Название песни или артист" aria-label="Поиск песен" autocomplete="off">
+    <button class="go" type="submit">Найти</button>
+  </form>
+</header>
+<div id="status"></div>
+<main id="list"></main>
+
+<footer>
+  <div class="bar">
+    <div class="ctl">
+      <button id="prev" aria-label="Предыдущий">⏮</button>
+      <button id="pp" class="main" aria-label="Играть или пауза">▶</button>
+      <button id="next" aria-label="Следующий">⏭</button>
+    </div>
+    <div class="info">
+      <div id="now">Выбери песню</div>
+      <div class="seek"><span id="cur">0:00</span><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Перемотка"><span id="dur">0:00</span></div>
+    </div>
+  </div>
+  <audio id="audio" preload="none"></audio>
+</footer>
+
+<script>
+const API = 'https://api.audius.co/v1';
+const APP_NAME = 'programmer-py-music';
+const $ = s => document.querySelector(s);
+const audio = $('#audio'), listEl = $('#list'), statusEl = $('#status');
+let tracks = [], idx = -1;
+
+const fmt = s => { s = Math.floor(s || 0); return Math.floor(s/60) + ':' + String(s%60).padStart(2,'0'); };
+
+function simplify(t){
+  const art = t.artwork || {};
+  return {
+    id: t.id,
+    title: t.title || 'Без названия',
+    artist: (t.user || {}).name || 'Неизвестный артист',
+    duration: t.duration || 0,
+    art: art['150x150'] || art['480x480'] || '',
+    stream: API + '/tracks/' + t.id + '/stream?app_name=' + APP_NAME
+  };
+}
+
+async function load(path, params, emptyMsg){
+  statusEl.textContent = 'Ищу…';
+  listEl.replaceChildren();
+  try{
+    const qs = new URLSearchParams({ ...params, app_name: APP_NAME });
+    const r = await fetch(API + path + '?' + qs);
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    tracks = (d.data || []).filter(t => t.is_streamable !== false).map(simplify);
+    statusEl.textContent = tracks.length ? '' : emptyMsg;
+  }catch(e){
+    tracks = [];
+    statusEl.textContent = 'Audius сейчас не отвечает. Проверь интернет и попробуй ещё раз.';
+  }
+  idx = -1;
+  render();
+}
+
+function render(){
+  listEl.replaceChildren(...tracks.map((t, i) => {
+    const b = document.createElement('button');
+    b.className = 'track' + (i === idx ? ' now' : '');
+    const c = document.createElement('div'); c.className = 'cover';
+    if (t.art) c.style.backgroundImage = 'url("' + t.art + '")';
+    const m = document.createElement('div');
+    const tt = document.createElement('div'); tt.className = 't'; tt.textContent = t.title;
+    const aa = document.createElement('div'); aa.className = 'a'; aa.textContent = t.artist;
+    m.append(tt, aa);
+    const d = document.createElement('div'); d.className = 'd'; d.textContent = fmt(t.duration);
+    b.append(c, m, d);
+    b.onclick = () => play(i);
+    return b;
+  }));
+}
+
+function play(i){
+  if (i < 0 || i >= tracks.length) return;
+  idx = i;
+  const t = tracks[i];
+  audio.src = t.stream;
+  audio.play().catch(() => {});
+  $('#now').textContent = t.artist + ' — ' + t.title;
+  document.title = t.title + ' · programmer.py music';
+  [...listEl.children].forEach((el, k) => el.classList.toggle('now', k === i));
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: t.title, artist: t.artist,
+      artwork: t.art ? [{ src: t.art, sizes: '150x150' }] : []
+    });
+    navigator.mediaSession.setActionHandler('nexttrack', () => play(idx + 1));
+    navigator.mediaSession.setActionHandler('previoustrack', () => play(idx - 1));
+  }
+}
+
+$('#f').onsubmit = e => {
+  e.preventDefault();
+  const q = $('#q').value.trim();
+  if (q) load('/tracks/search', { query: q, limit: 30 }, 'Ничего не нашлось. Попробуй другое название.');
+};
+$('#pp').onclick = () => { if (idx < 0 && tracks.length) play(0); else audio.paused ? audio.play() : audio.pause(); };
+$('#next').onclick = () => play(idx + 1);
+$('#prev').onclick = () => play(idx - 1);
+audio.onplay = () => $('#pp').textContent = '⏸';
+audio.onpause = () => $('#pp').textContent = '▶';
+audio.onended = () => play(idx + 1);
+audio.onerror = () => { if (audio.getAttribute('src')) { statusEl.textContent = 'Этот трек не воспроизводится, включаю следующий.'; play(idx + 1); } };
+audio.ontimeupdate = () => {
+  $('#cur').textContent = fmt(audio.currentTime);
+  if (audio.duration) { $('#dur').textContent = fmt(audio.duration); $('#seek').value = audio.currentTime / audio.duration * 1000; }
+};
+$('#seek').oninput = e => { if (audio.duration) audio.currentTime = e.target.value / 1000 * audio.duration; };
+
+try {
+  if (window.Telegram && Telegram.WebApp) {
+    Telegram.WebApp.ready();
+    Telegram.WebApp.expand();
+    try { Telegram.WebApp.setHeaderColor('#2c2a50'); Telegram.WebApp.setBackgroundColor('#2c2a50'); } catch (e) {}
+  }
+} catch (e) {}
+
+const startQ = (new URLSearchParams(location.search).get('q') || '').trim();
+if (startQ) {
+  $('#q').value = startQ;
+  load('/tracks/search', { query: startQ, limit: 30 }, 'Ничего не нашлось. Попробуй другое название.');
+} else {
+  load('/tracks/trending', { limit: 30 }, 'Не удалось загрузить популярное.');
+}
+</script>
+</body>
+</html>
+"""
+
+
+@app.route("/music")
+def music_page():
+    return Response(MUSIC_PAGE, mimetype="text/html")
+
+
 def run_web():
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port)
@@ -1886,6 +2081,7 @@ def help_cmd(message):
         "/file <запрос> — файлы (xlsx, docx, pdf, pptx, py, html...)\n"
         "/search <запрос> — поиск в интернете\n"
         "/weather <город> — погода\n"
+        "/music [песня или артист] — музыкальный плеер\n"
         "/gemini <запрос> — прямой запрос к Gemini\n\n"
         "Тексты:\n"
         "/sum, /tr, /fix <текст> — пересказ, перевод, исправление (можно ответом на сообщение)\n"
@@ -2385,6 +2581,35 @@ def delnote_cmd(message):
 
 
 # ════════════════════════════════════════════════════════════════
+#  МУЗЫКА (Telegram Mini App, треки берутся с Audius)
+# ════════════════════════════════════════════════════════════════
+def music_base_url():
+    return (os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+
+
+def send_music_player(message, query=""):
+    base = music_base_url()
+    if not base.startswith("https://"):
+        bot.reply_to(message, "Плеер не настроен: добавь в Render переменную PUBLIC_URL "
+                              "(адрес сервиса вида https://имя.onrender.com).")
+        return
+    url = base + "/music"
+    if query:
+        url += "?q=" + urllib.parse.quote(query)
+    markup = types.InlineKeyboardMarkup()
+    if message.chat.type == "private":
+        markup.add(types.InlineKeyboardButton("🎵 Открыть плеер", web_app=types.WebAppInfo(url=url)))
+    markup.add(types.InlineKeyboardButton("🌐 Открыть в браузере", url=url))
+    text = f"Ищу «{query}» в плеере 👇" if query else "Музыкальный плеер programmer.py 👇"
+    bot.reply_to(message, text, reply_markup=markup)
+
+
+@bot.message_handler(commands=["music"])
+def music_cmd(message):
+    send_music_player(message, clean_command_args(message.text or "", "music"))
+
+
+# ════════════════════════════════════════════════════════════════
 #  ЕСТЕСТВЕННЫЙ ЯЗЫК
 # ════════════════════════════════════════════════════════════════
 def find_keyword(lower_text, keywords):
@@ -2442,6 +2667,12 @@ def process_natural_language_request(message, text, edit_message_id=None):
         if query:
             execute_search(message, query)
             return
+
+    kw = find_keyword(lower_text, ["включи музыку", "включи песню", "найди песню", "найди музыку",
+                                   "хочу послушать"])
+    if kw:
+        send_music_player(message, strip_keyword(clean_text, kw))
+        return
 
     if looks_like_code_request(clean_text):
         execute_code_request(message, clean_text, edit_message_id)
