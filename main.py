@@ -58,7 +58,8 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 HF_TOKEN = os.getenv("HF_TOKEN")            # необязательно: бесплатный токен Hugging Face
-ADMIN_ID = os.getenv("ADMIN_ID", "").strip()  # необязательно: ограничить /diag
+ADMIN_ID = os.getenv("ADMIN_ID", "").strip()  # ID админов через запятую: 111111,222222
+ADMIN_IDS = {x for x in re.split(r"[,;\s]+", ADMIN_ID) if x}
 DATA_DIR = os.getenv("DATA_DIR", ".")
 TZ_OFFSET_HOURS = float(os.getenv("BOT_TZ_OFFSET", "5"))  # Ташкент = UTC+5
 
@@ -1872,6 +1873,118 @@ def args_or_reply(message, command_name):
 
 
 # ════════════════════════════════════════════════════════════════
+#  ЧЁРНЫЙ СПИСОК: блокировка пользователей и целых групп
+#  (положительный ID — человек, отрицательный — группа/чат)
+# ════════════════════════════════════════════════════════════════
+BANNED_ENV = {x.strip() for x in os.getenv("BANNED_IDS", "").split(",") if x.strip()}
+banned_ids = {str(x) for x in load_json("banned.json", [])} | BANNED_ENV
+
+
+def is_admin(user_id):
+    return str(user_id) in ADMIN_IDS
+
+
+def is_blocked(user_id, chat_id):
+    if is_admin(user_id):
+        return False
+    return str(user_id) in banned_ids or str(chat_id) in banned_ids
+
+
+def save_banned():
+    with data_lock:
+        save_json("banned.json", sorted(banned_ids - BANNED_ENV))
+
+
+@bot.message_handler(func=lambda m: is_blocked(m.from_user.id if m.from_user else 0, m.chat.id),
+                     content_types=telebot.util.content_type_media)
+def blocked_message(message):
+    return  # заблокированным не отвечаем вообще
+
+
+@bot.callback_query_handler(func=lambda c: is_blocked(c.from_user.id, c.message.chat.id if c.message else 0))
+def blocked_callback(call):
+    try:
+        bot.answer_callback_query(call.id, "⛔ Доступ закрыт", show_alert=True)
+    except Exception:
+        pass
+
+
+def ban_target(message, cmd):
+    arg = clean_command_args(message.text or "", cmd)
+    if arg.lower() in ("here", "тут", "чат", "группа"):
+        return str(message.chat.id)
+    if re.fullmatch(r"-?\d+", arg):
+        return arg
+    if message.reply_to_message and message.reply_to_message.from_user:
+        return str(message.reply_to_message.from_user.id)
+    return None
+
+
+def admin_gate(message):
+    if not ADMIN_IDS:
+        bot.reply_to(message, "Чтобы управлять доступом, добавь в Render переменную ADMIN_ID (твой Telegram ID).")
+        return False
+    return is_admin(message.from_user.id) if message.from_user else False
+
+
+@bot.message_handler(commands=["ban"])
+def ban_cmd(message):
+    if not admin_gate(message):
+        return
+    target = ban_target(message, "ban")
+    if not target:
+        bot.reply_to(message, "Кого заблокировать?\n"
+                              "• ответом на сообщение человека: /ban\n"
+                              "• по ID: /ban 123456789\n"
+                              "• группу целиком: /ban here (в самой группе) или /ban -100123456789")
+        return
+    if target in ADMIN_IDS:
+        bot.reply_to(message, "Себя заблокировать нельзя.")
+        return
+    banned_ids.add(target)
+    save_banned()
+    if target.startswith("-"):
+        try:
+            bot.leave_chat(int(target))
+        except Exception:
+            pass
+    bot.reply_to(message, f"⛔ Заблокирован: {target}")
+
+
+@bot.message_handler(commands=["unban"])
+def unban_cmd(message):
+    if not admin_gate(message):
+        return
+    target = ban_target(message, "unban")
+    if not target:
+        bot.reply_to(message, "Кого разблокировать? Ответом на сообщение или по ID: /unban 123456789")
+        return
+    if target in BANNED_ENV:
+        bot.reply_to(message, "Этот ID записан в переменной BANNED_IDS на Render, убери его оттуда.")
+        return
+    banned_ids.discard(target)
+    save_banned()
+    bot.reply_to(message, f"✅ Разблокирован: {target}")
+
+
+@bot.message_handler(commands=["banlist"])
+def banlist_cmd(message):
+    if not admin_gate(message):
+        return
+    if not banned_ids:
+        bot.reply_to(message, "Чёрный список пуст.")
+        return
+    users = sorted(i for i in banned_ids if not i.startswith("-"))
+    chats = sorted(i for i in banned_ids if i.startswith("-"))
+    out = "Заблокированы:\n"
+    if users:
+        out += "\nЛюди:\n" + "\n".join(users)
+    if chats:
+        out += "\n\nГруппы:\n" + "\n".join(chats)
+    bot.reply_to(message, out)
+
+
+# ════════════════════════════════════════════════════════════════
 #  КОМАНДЫ
 # ════════════════════════════════════════════════════════════════
 @bot.message_handler(commands=["start", "help"])
@@ -1920,7 +2033,7 @@ def stats_cmd(message):
 
 @bot.message_handler(commands=["diag"])
 def diag_cmd(message):
-    if ADMIN_ID and str(message.from_user.id) != ADMIN_ID:
+    if ADMIN_IDS and str(message.from_user.id) not in ADMIN_IDS:
         return
     msg = bot.reply_to(message, "Проверяю сервисы, это займёт около минуты...")
     lines = []
