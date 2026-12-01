@@ -151,6 +151,8 @@ if GEMINI_API_KEY:
 
 user_histories = {}
 user_modes = {}
+# Предпочтительная модель именно для генерации кода: auto / gemini / groq.
+user_code_models = {}
 image_prompts = {}
 stats = {"users": set(), "images_generated": 0, "files_generated": 0, "voice_messages": 0}
 
@@ -189,6 +191,26 @@ CHAINS = {
     "best": [("gemini", "pro"), ("groq", "openai/gpt-oss-120b"), ("gemini", "flash"),
              ("groq", "qwen/qwen3-32b"), ("groq", "llama-3.3-70b-versatile"), ("g4f", "auto")],
     "fast": [("groq", "openai/gpt-oss-20b"), ("gemini", "flash"), ("g4f", "auto")],
+
+    # Цепочки только для генерации кода: Gemini основная, GPT-OSS — резерв.
+    "code_auto": [
+        ("gemini", "pro"), ("groq", "openai/gpt-oss-120b"),
+        ("gemini", "flash"), ("groq", "openai/gpt-oss-20b"),
+        ("groq", "qwen/qwen3-32b"), ("groq", "llama-3.3-70b-versatile"),
+        ("g4f", "auto")
+    ],
+    "code_gemini": [
+        ("gemini", "pro"), ("gemini", "flash"),
+        ("groq", "openai/gpt-oss-120b"), ("groq", "openai/gpt-oss-20b"),
+        ("groq", "qwen/qwen3-32b"), ("groq", "llama-3.3-70b-versatile"),
+        ("g4f", "auto")
+    ],
+    "code_groq": [
+        ("groq", "openai/gpt-oss-120b"), ("gemini", "pro"),
+        ("gemini", "flash"), ("groq", "openai/gpt-oss-20b"),
+        ("groq", "qwen/qwen3-32b"), ("groq", "llama-3.3-70b-versatile"),
+        ("g4f", "auto")
+    ],
 }
 
 TRANSIENT_MARKERS = ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "500", "INTERNAL",
@@ -455,6 +477,16 @@ def ask_ai_with_history(user_id, prompt, store=True, chain="chat", max_tokens=30
 # ════════════════════════════════════════════════════════════════
 #  ГЕНЕРАЦИЯ КОДА: план → написание → ревью и доработка → проверка
 # ════════════════════════════════════════════════════════════════
+def code_chain_for(user_id):
+    """Возвращает цепочку моделей кода с учётом выбора пользователя."""
+    preference = user_code_models.get(user_id, "auto")
+    return {
+        "gemini": "code_gemini",
+        "groq": "code_groq",
+        "auto": "code_auto",
+    }.get(preference, "code_auto")
+
+
 LANG_EXT = {
     "python": "py", "py": "py", "python3": "py", "javascript": "js", "js": "js", "typescript": "ts",
     "ts": "ts", "html": "html", "css": "css", "json": "json", "bash": "sh", "sh": "sh", "shell": "sh",
@@ -513,9 +545,9 @@ def find_code_errors(text):
     return "\n".join(problems)
 
 
-def _write_full(messages, progress, label):
+def _write_full(messages, progress, label, chain="code_auto"):
     """Один полный проход генерации с автодописыванием при обрыве."""
-    text, finish = call_llm(messages, chain="best", max_tokens=8000, timeout=170, temperature=0.25, effort="high")
+    text, finish = call_llm(messages, chain=chain, max_tokens=8000, timeout=170, temperature=0.25, effort="high")
     rounds = 0
     while finish == "length" and rounds < 4:
         rounds += 1
@@ -526,7 +558,7 @@ def _write_full(messages, progress, label):
                                         "вступлений. Если обрыв внутри блока кода — продолжай код без нового "
                                         "открывающего ```."},
         ]
-        more, finish = call_llm(cont, chain="best", max_tokens=8000, timeout=170, temperature=0.25, effort="medium")
+        more, finish = call_llm(cont, chain=chain, max_tokens=8000, timeout=170, temperature=0.25, effort="medium")
         text = merge_continuation(text, more)
     return text, finish
 
@@ -538,6 +570,8 @@ def generate_code(user_id, task, progress=None, use_history=True):
         system += ("\n10. Короткое пояснение после кода напиши в саркастичном стиле Нейрохама (без мата), "
                    "но сам код должен быть безупречным и без шуток внутри.")
     hist = history_tail(user_id, 6) if use_history else []
+    code_chain = code_chain_for(user_id)
+    progress("🧠 Модель для кода: " + user_code_models.get(user_id, "auto").upper())
 
     # 1) План (пропускаем, если пользователь прислал готовый код на доработку)
     plan = ""
@@ -546,7 +580,7 @@ def generate_code(user_id, task, progress=None, use_history=True):
         try:
             plan, _ = call_llm(
                 [{"role": "system", "content": PLAN_SYSTEM}, {"role": "user", "content": task}],
-                chain="best", max_tokens=1800, timeout=90, temperature=0.3, effort="medium")
+                chain=code_chain, max_tokens=1800, timeout=90, temperature=0.3, effort="medium")
         except Exception as e:
             print(f"⚠️ План не получен: {e}")
 
@@ -559,13 +593,13 @@ def generate_code(user_id, task, progress=None, use_history=True):
 
     # 2) Написание
     progress("💻 Пишу код. Это может занять несколько минут...")
-    text, finish = _write_full(base, progress, "💻 Дописываю")
+    text, finish = _write_full(base, progress, "💻 Дописываю", chain=code_chain)
 
     # 3) Ревью и доработка
     progress("🔍 Делаю ревью и довожу до ума...")
     try:
         review_msgs = base + [{"role": "assistant", "content": text}, {"role": "user", "content": REVIEW_PROMPT}]
-        improved, fin2 = _write_full(review_msgs, progress, "🔍 Дописываю доработку")
+        improved, fin2 = _write_full(review_msgs, progress, "🔍 Дописываю доработку", chain=code_chain)
         if (fin2 == "stop" and not find_code_errors(improved)
                 and code_size(improved) >= 0.85 * max(code_size(text), 1)):
             text = improved
@@ -586,7 +620,7 @@ def generate_code(user_id, task, progress=None, use_history=True):
                                         "ответ целиком (все файлы полностью) в том же формате."},
         ]
         try:
-            new_text, fin = _write_full(fix, progress, "🔧 Дописываю исправление")
+            new_text, fin = _write_full(fix, progress, "🔧 Дописываю исправление", chain=code_chain)
         except Exception as e:
             print(f"⚠️ Автоисправление не удалось: {e}")
             break
@@ -2250,6 +2284,45 @@ def ai_tools_cmd(message):
         edit_or_send_long(message.chat.id, msg.message_id, reply)
     except Exception as e:
         edit_or_send_long(message.chat.id, msg.message_id, f"Ошибка обработки: {short_err(e, 300)}")
+
+
+@bot.message_handler(commands=["model"])
+def model_cmd(message):
+    """Выбор приоритетной модели для генерации кода."""
+    user_id = message.chat.id
+    arg = clean_command_args(message.text, "model").strip().lower()
+
+    aliases = {
+        "gemini": "gemini", "гемини": "gemini",
+        "groq": "groq", "gpt": "groq", "oss": "groq", "gpt-oss": "groq",
+        "auto": "auto", "авто": "auto",
+    }
+
+    labels = {
+        "auto": "Авто: Gemini → GPT-OSS 120B → запасные модели",
+        "gemini": "Gemini в приоритете → резерв Groq/GPT-OSS",
+        "groq": "GPT-OSS 120B в приоритете → резерв Gemini",
+    }
+
+    if not arg:
+        current = user_code_models.get(user_id, "auto")
+        bot.reply_to(
+            message,
+            "Модель генерации кода: " + labels[current] + "\\n\\n"
+            "Выбрать модель:\\n"
+            "/model auto — автоматический выбор (рекомендуется)\\n"
+            "/model gemini — сначала Gemini\\n"
+            "/model groq — сначала GPT-OSS 120B через Groq"
+        )
+        return
+
+    selected = aliases.get(arg)
+    if not selected:
+        bot.reply_to(message, "Неизвестная модель. Используй: /model auto, /model gemini или /model groq")
+        return
+
+    user_code_models[user_id] = selected
+    bot.reply_to(message, "✅ Для генерации кода установлено: " + labels[selected])
 
 
 @bot.message_handler(commands=["code", "review"])
