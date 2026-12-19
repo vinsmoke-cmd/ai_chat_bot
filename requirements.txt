@@ -1,7 +1,6 @@
 pyTelegramBotAPI>=4.20
 requests>=2.31
 Flask>=3.0
-python-dotenv>=1.0
 groq>=0.9
 google-genai>=1.0
 g4f
@@ -14,4 +13,5 @@ reportlab>=4.0
 Pillow>=10.0
 tavily-python>=0.3
 ddgs>=9.0
-cryptography>=42.0
+tzdata
+python-dotenv
