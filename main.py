@@ -1433,12 +1433,24 @@ def _send_text(chat_id, text, markup=None, reply_to=None):
         raise
 
 
+def strip_role_labels(text):
+    """Удаляет технические метки ролей, если модель случайно вывела их в ответ."""
+    value = str(text or "")
+    value = re.sub(r"(?im)^\s*\[\s*(?:assistant|ассистент)\s*\]\s*", "", value)
+    value = re.sub(r"(?im)^\s*(?:assistant|ассистент)\s*:\s*", "", value)
+    # Иногда модель вставляет метку после перевода строки или в начале цитируемого ответа.
+    value = re.sub(r"(?im)(?<=\n)\s*\[\s*(?:assistant|ассистент)\s*\]\s*", "", value)
+    return value.strip()
+
+
 def send_ai_response(chat_id, text, markup=None, reply_to=None):
     """Отправляет ответ ИИ: текст — чистым текстом, код — блоками/файлом.
     Клавиатура `markup` прикрепляется к последнему сообщению. Возвращает его (или None)."""
     if not text:
         return None
-    text = str(text)
+    text = strip_role_labels(text)
+    if not text:
+        return None
     if len(text) > AI_MAX_RESPONSE_LENGTH:
         text = text[:AI_MAX_RESPONSE_LENGTH] + "\n\n[Ответ сокращён из-за максимального размера.]"
     items, code_index = [], 0
