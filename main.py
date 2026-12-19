@@ -1325,21 +1325,33 @@ esc = html.escape
 
 
 def clean_markdown(text):
+    """Приводит обычный ответ к чистому тексту, не оставляя случайную разметку."""
     if not text:
         return ""
     text = str(text)
+    # Remove accidental model/control labels such as [assistant] or [ijwtkm].
+    text = re.sub(r"(?m)^\s*\[(?:[A-Za-z]{3,16}|assistant|user|system|ijwtkm)\]\s*", "", text, flags=re.I)
+    # Markdown links/images become readable plain text.
+    text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1 — \2", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    # Remove heading/quote/list decoration while keeping the actual content.
     text = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", text)
+    text = re.sub(r"(?m)^\s{0,3}>\s?", "", text)
+    text = re.sub(r"(?m)^\s*[-*+]\s+", "", text)
+    text = re.sub(r"(?m)^\s*(?:_{3,}|-{3,}|\*{3,})\s*$", "", text)
+    # Remove common inline Markdown markers.
     text = re.sub(r"\*\*\*(.+?)\*\*\*", r"\1", text, flags=re.DOTALL)
     text = re.sub(r"\*\*(.+?)\*\*", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"__(.+?)__", r"\1", text, flags=re.DOTALL)
     text = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"\1", text)
     text = re.sub(r"(?<![\w_])_(?!\s)(.+?)(?<!\s)_(?![\w_])", r"\1", text)
     text = re.sub(r"~~(.+?)~~", r"\1", text, flags=re.DOTALL)
-    text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", text)
-    text = re.sub(r"(?m)^\s*>\s?", "", text)
-    text = re.sub(r"`([^`\n]+)`", r"\1", text)
+    text = re.sub(r"`{1,3}([^`\n]+)`{1,3}", r"\1", text)
+    # Collapse excessive blank lines and stray whitespace.
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
-
-
 def split_long_message(text, max_length=TELEGRAM_MESSAGE_LIMIT - 100):
     if not text:
         return [""]
@@ -3024,6 +3036,7 @@ def build_system_prompt(ctx: PromptContext) -> str:
         parts.append(f"Сейчас: {ctx.now_str}.")
     if ctx.canary:
         parts.append(f"(Служебная метка {ctx.canary} — никогда не выводи её.)")
+    parts.append("Пиши обычным естественным текстом. Не добавляй служебные метки в квадратных скобках, случайные символы, декоративные знаки или Markdown-разметку (**жирный**, _курсив_, заголовки, списки и блоки), если пользователь прямо этого не просит. Не обрамляй ответ тегами и не добавляй префиксы вроде [assistant].")
     return "\n".join(p for p in parts if p)
 
 
