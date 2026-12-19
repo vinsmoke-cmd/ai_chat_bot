@@ -6035,14 +6035,8 @@ def tz_text(user):
 
 # ── клавиатуры под сообщениями ──
 def reply_markup(row_id, user=None, voice_only=False):
-    """Под ответом: оценка и озвучка. row_id — id сообщения в истории (0, если память выключена)."""
-    row = []
-    if voice_only:
-        row.append(("📝 Текст", f"txt:{row_id}"))
-    row += [("👍", f"fb:up:{row_id}"), ("👎", f"fb:dn:{row_id}")]
-    if not voice_only:
-        row.append(("🔊", f"say:{row_id}"))
-    return kb([row])
+    """Кнопки под ответами отключены."""
+    return None
 
 
 def reasons_markup(row_id):
@@ -9945,13 +9939,13 @@ def ask_state(chat_id, uid, state, prompt, data=None, ttl=600):
 #  Отправка ответа
 # ════════════════════════════════════════════════════════════════
 def deliver_reply(message, reply, inc=None, buttons=True, post=True):
-    """Отправляет ответ (с кнопками оценки/озвучки; голосом — по настройкам) и в фоне обновляет память."""
+    """Отправляет ответ (голосом — только если включён режим голосовых ответов) и обновляет память."""
     chat_id = message.chat.id
     private = message.chat.type == "private"
     uid = inc.user_id if inc else message.from_user.id
     user = svc.users.get(uid)
     reply_to = None if private else message.message_id
-    show = bool(buttons and reply.ok and user is not None and user.get("feedback_buttons") and private)
+    show = False  # Кнопки лайка, дизлайка и озвучки отключены.
     if reply.speak and reply.ok and user:
         if user.get("voice_text"):
             send_ai_response(chat_id, reply.text, markup=reply_markup(reply.row_id, user) if show else None, reply_to=reply_to)
