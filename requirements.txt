@@ -15,4 +15,4 @@ python-pptx
 reportlab
 g4f
 youtube-transcript-api
-yt-dlp[default]
+yt-dlp[default,deno]
