@@ -8998,7 +8998,11 @@ def _ytdlp_opts(**extra):
     # cookies.txt (необязательно) помогает, если YouTube просит «подтвердить, что вы не бот»
     cookies = os.getenv("YTDLP_COOKIES", "cookies.txt")
     if os.path.isfile(cookies):
-        opts["cookiefile"] = cookies
+        # yt-dlp перезаписывает cookiefile, а /etc/secrets на Render только для чтения
+        tmp = os.path.join(tempfile.gettempdir(), "yt_cookies.txt")
+        if not os.path.exists(tmp) or os.path.getmtime(cookies) > os.path.getmtime(tmp):
+            shutil.copyfile(cookies, tmp)
+        opts["cookiefile"] = tmp
     opts.update(extra)
     return opts
 
