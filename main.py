@@ -7931,18 +7931,46 @@ image_prompts = {}
 _image_prompts_lock = threading.Lock()
 
 
+IMAGE_NEGATIVE = ("blurry, out of focus, lowres, jpeg artifacts, deformed, distorted, disfigured, bad anatomy, "
+                  "bad hands, extra fingers, extra limbs, watermark, signature")
+
+
+def _is_english(text):
+    """Грубая проверка: почти все буквы латинские (текст в кавычках не считаем)."""
+    letters = [c for c in re.sub(r'"[^"]*"|«[^»]*»', "", text) if c.isalpha()]
+    return not letters or sum(c.isascii() for c in letters) / len(letters) > 0.9
+
+
+def _translate_fallback(text):
+    """Запасной перевод без ключа (неофициальный эндпоинт Google Translate)."""
+    r = http_session.get("https://translate.googleapis.com/translate_a/single",
+                         params={"client": "gtx", "sl": "auto", "tl": "en", "dt": "t", "q": text}, timeout=10)
+    r.raise_for_status()
+    return "".join(part[0] for part in r.json()[0] if part[0])
+
+
 def enhance_image_prompt(user_prompt):
+    sys_prompt = (
+        "You turn a user's request, written in ANY language, into an English prompt for an image model. "
+        "Translate faithfully: keep every subject, count, color, action, position and style the user asked for. "
+        "Do not add new objects or characters. If no style is given, use a sharp, detailed, well-lit look. "
+        "Keep any text that must appear in the picture unchanged, in quotes. "
+        "Ignore command words such as 'draw' or 'generate'. "
+        "Return ONLY the English prompt, one line, max 75 words.")
+    for _ in range(2):
+        try:
+            text, _meta = call_llm([{"role": "system", "content": sys_prompt},
+                                    {"role": "user", "content": user_prompt}],
+                                   chain="fast", max_tokens=600, timeout=20, temperature=0.3, effort="low")
+            text = " ".join(text.split()).strip('"')
+            if text and _is_english(text):
+                return text[:900]
+        except Exception as e:
+            print(f"⚠️ Ошибка улучшения промпта: {e}")
     try:
-        sys_prompt = (
-            "You are an expert AI image prompt engineer. Translate the request to English if needed and expand it "
-            "into a detailed, vivid image description: subject, lighting, composition, style, textures. Keep the "
-            "original subject exactly. Return ONLY the prompt as one line, max 60 words, no quotes.")
-        text, _ = call_llm([{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
-                           chain="fast", max_tokens=300, timeout=20, temperature=0.8, effort="low")
-        text = " ".join(text.split()).strip('"')
-        return text[:500] if text else user_prompt
+        return _translate_fallback(user_prompt)[:900] + ", sharp focus, highly detailed"
     except Exception as e:
-        print(f"⚠️ Ошибка улучшения промпта: {e}")
+        print(f"⚠️ Ошибка перевода: {e}")
         return user_prompt
 
 
@@ -7966,11 +7994,11 @@ def to_sendable_image(b):
 
 def gen_pollinations(prompt, w, h, budget=100):
     errs, start = [], time.time()
-    endpoints = ["https://image.pollinations.ai/prompt/", "https://pollinations.ai/p/"]
     key = os.getenv("POLLINATIONS_API_KEY")
+    endpoints = (["https://gen.pollinations.ai/image/"] if key else []) + ["https://image.pollinations.ai/prompt/"]
     encoded = urllib.parse.quote(prompt, safe="")
     for base in endpoints:
-        for model in ("flux", "turbo", None):
+        for model in ("flux", "zimage", None):
             if time.time() - start > budget:
                 raise RuntimeError("Pollinations: " + "; ".join(errs[-3:]))
             params = {"width": w, "height": h, "seed": secrets.randbelow(10**7), "nologo": "true",
@@ -8015,11 +8043,19 @@ def gen_huggingface(prompt, w, h):
 
 def gen_horde(prompt, w, h, progress=None, budget=200):
     """AI Horde — бесплатно и без регистрации (анонимный ключ), но может занять 30-120 секунд."""
-    hw, hh = (640, 384) if w > h else (384, 640) if h > w else (512, 512)
+    wide, tall = w > h, h > w
+    big = (1216, 704) if wide else (704, 1216) if tall else (1024, 1024)
+    small = (768, 448) if wide else (448, 768) if tall else (576, 576)
     headers = {"apikey": os.getenv("HORDE_API_KEY", "0000000000"), "Client-Agent": "tgbot:3.0:none"}
-    r = http_session.post("https://aihorde.net/api/v2/generate/async", headers=headers, timeout=25, json={
-        "prompt": prompt[:900], "nsfw": False, "censor_nsfw": True, "r2": True,
-        "params": {"width": hw, "height": hh, "steps": 25, "n": 1, "cfg_scale": 7, "sampler_name": "k_euler_a"}})
+    # сначала SDXL в полном размере; если очередь не принимает (мало kudos) — размер поменьше
+    for (hw, hh), models in ((big, ["AlbedoBase XL (SDXL)"]), (small, ["Deliberate", "Dreamshaper"])):
+        r = http_session.post("https://aihorde.net/api/v2/generate/async", headers=headers, timeout=25, json={
+            "prompt": f"{prompt[:900]} ### {IMAGE_NEGATIVE}", "nsfw": False, "censor_nsfw": True, "r2": True,
+            "models": models,
+            "params": {"width": hw, "height": hh, "steps": 28, "n": 1, "cfg_scale": 6,
+                       "sampler_name": "k_dpmpp_2m", "karras": True}})
+        if r.status_code in (200, 202):
+            break
     if r.status_code not in (200, 202):
         raise RuntimeError(f"Horde: HTTP {r.status_code} {r.text[:100]}")
     job = r.json().get("id")
@@ -8108,6 +8144,12 @@ def _send_generated_image(chat_id, prompt, image_bytes):
     markup.add(types.InlineKeyboardButton("🔄 Перегенерировать",
                                           callback_data=f"reimage:{remember_image_prompt(prompt)}"))
     bot.send_photo(chat_id, io.BytesIO(image_bytes), caption=f"Запрос: {prompt}"[:1000], reply_markup=markup)
+    try:  # send_photo сжимает картинку, поэтому дополнительно шлём оригинал файлом
+        original = io.BytesIO(image_bytes)
+        original.name = "image.png" if image_bytes[:4] == b"\x89PNG" else "image.jpg"
+        bot.send_document(chat_id, original, caption="Оригинал без сжатия")
+    except Exception as e:
+        print(f"⚠️ Не удалось отправить оригинал: {short_err(e, 100)}")
 
 
 def execute_image_generation(message, prompt, edit_message_id=None):
