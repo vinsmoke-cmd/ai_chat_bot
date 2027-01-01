@@ -8993,25 +8993,107 @@ def audius_download(track):
     return buf
 
 
+def _ytdlp_opts(**extra):
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 20, "retries": 3}
+    # cookies.txt (необязательно) помогает, если YouTube просит «подтвердить, что вы не бот»
+    cookies = os.getenv("YTDLP_COOKIES", "cookies.txt")
+    if os.path.isfile(cookies):
+        opts["cookiefile"] = cookies
+    opts.update(extra)
+    return opts
+
+
+def ytdlp_search(prefix, query, limit=5):
+    import yt_dlp
+    with yt_dlp.YoutubeDL(_ytdlp_opts(extract_flat=True)) as ydl:
+        info = ydl.extract_info(f"{prefix}{limit}:{query}", download=False)
+    found = []
+    for e in (info or {}).get("entries") or []:
+        url = (e or {}).get("webpage_url") or (e or {}).get("url")
+        if url:
+            found.append({"url": url, "title": e.get("title") or "",
+                          "artist": e.get("uploader") or e.get("channel") or "",
+                          "duration": e.get("duration") or 0})
+    return found
+
+
+def music_find(query):
+    """YouTube, SoundCloud и Audius вперемешку: если один источник лёг, работают остальные."""
+    groups = []
+    for prefix in ("ytsearch", "scsearch"):
+        try:
+            groups.append(ytdlp_search(prefix, query))
+        except Exception as e:
+            logging.warning("music search %s: %s", prefix, short_err(e))
+    try:
+        groups.append([{"audius": t, "title": t.get("title") or "",
+                        "artist": (t.get("user") or {}).get("name") or "",
+                        "duration": t.get("duration") or 0} for t in audius_search(query, 5)])
+    except Exception as e:
+        logging.warning("music search audius: %s", short_err(e))
+    return [g[i] for i in range(5) for g in groups if i < len(g)]
+
+
+def music_title_from_link(url):
+    """Spotify / Apple / Яндекс / Deezer не отдают аудио: берём название и ищем в других местах."""
+    r = http_session.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0 (compatible; bot)"})
+    r.raise_for_status()
+    found = dict(re.findall(r'<meta[^>]+property="og:(title|description)"[^>]+content="([^"]*)"', r.text))
+    title = html.unescape(found.get("title", "")).strip()
+    extra = html.unescape(found.get("description", "")).split("·")[0].strip()
+    if not title:
+        raise ValueError("не смог прочитать название по ссылке")
+    return f"{title} {extra}"[:150]
+
+
+def ytdlp_download(url, folder):
+    import yt_dlp
+    opts = _ytdlp_opts(format="bestaudio[ext=m4a]/bestaudio/best",
+                       outtmpl=os.path.join(folder, "a.%(ext)s"),
+                       max_filesize=200 * 1024 * 1024)
+    if shutil.which("ffmpeg"):
+        opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+                                   "preferredquality": "192"}]
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+    if info.get("entries"):
+        info = next(e for e in info["entries"] if e)
+    files = [p for p in Path(folder).iterdir() if p.suffix not in (".part", ".ytdl")]
+    if not files:
+        raise ValueError("не удалось скачать (возможно, файл слишком большой)")
+    path = max(files, key=lambda p: p.stat().st_size)
+    if path.stat().st_size > MUSIC_MAX_BYTES:
+        raise ValueError("файл больше 50 МБ, Telegram не пропустит")
+    return path, info
+
+
 def music_send_from(chat_id, status_id):
-    """Отправляет трек с текущей позиции; если не вышло — пробует следующие (до 3 раз)."""
+    """Отправляет трек с текущей позиции; если не вышло — пробует следующие (до 6 раз)."""
     st = music_state.get(chat_id)
     last_err = None
-    for _ in range(3):
+    for _ in range(6):
         if not st or st["i"] >= len(st["tracks"]):
             break
         t = st["tracks"][st["i"]]
-        title = t.get("title") or "Без названия"
-        artist = (t.get("user") or {}).get("name") or "Неизвестный артист"
         try:
-            audio = audius_download(t)
-            audio.name = (re.sub(r'[\\/:*?"<>|]', "", f"{artist} - {title}").strip()[:80] or "track") + ".mp3"
-            markup = None
-            if st["i"] + 1 < len(st["tracks"]):
-                markup = types.InlineKeyboardMarkup()
-                markup.add(types.InlineKeyboardButton("➡️ Другая песня", callback_data="music_next"))
-            bot.send_audio(chat_id, audio, title=title, performer=artist,
-                           duration=int(t.get("duration") or 0), reply_markup=markup, timeout=120)
+            with tempfile.TemporaryDirectory() as folder:
+                title, artist, duration = t.get("title"), t.get("artist"), t.get("duration")
+                if "audius" in t:
+                    audio, ext = audius_download(t["audius"]), ".mp3"
+                else:
+                    path, info = ytdlp_download(t["url"], folder)
+                    title = info.get("track") or info.get("title") or title
+                    artist = info.get("artist") or info.get("uploader") or artist
+                    duration = info.get("duration") or duration
+                    audio, ext = io.BytesIO(path.read_bytes()), path.suffix
+                title, artist = title or "Без названия", artist or "Неизвестный артист"
+                audio.name = (re.sub(r'[\\/:*?"<>|]', "", f"{artist} - {title}").strip()[:80] or "track") + ext
+                markup = None
+                if st["i"] + 1 < len(st["tracks"]):
+                    markup = types.InlineKeyboardMarkup()
+                    markup.add(types.InlineKeyboardButton("➡️ Другая песня", callback_data="music_next"))
+                bot.send_audio(chat_id, audio, title=title, performer=artist,
+                               duration=int(duration or 0), reply_markup=markup, timeout=180)
             try:
                 bot.delete_message(chat_id, status_id)
             except Exception:
@@ -9019,6 +9101,7 @@ def music_send_from(chat_id, status_id):
             return True
         except Exception as e:
             last_err = e
+            logging.warning("music send: %s", short_err(e, 300))
             st["i"] += 1
     try:
         bot.edit_message_text(f"Не получилось отправить трек: {short_err(last_err) if last_err else 'больше вариантов нет'}",
@@ -9031,14 +9114,24 @@ def music_send_from(chat_id, status_id):
 def music_search_and_send(message, query):
     query = (query or "").strip()
     if not query:
-        bot.reply_to(message, "Напиши, что найти.\nПример: /music Imagine Dragons Believer")
+        bot.reply_to(message, "Напиши название или кинь ссылку.\nПример: /music Imagine Dragons Believer")
         return
     msg = bot.reply_to(message, f"🎵 Ищу «{query[:80]}»...")
     try:
-        tracks = audius_search(query)
-    except Exception:
-        bot.edit_message_text("Музыкальный сервис сейчас не отвечает, попробуй ещё раз чуть позже.",
-                              message.chat.id, msg.message_id)
+        link = re.search(r"https?://\S+", query)
+        if link:
+            url = link.group(0)
+            if not is_safe_url(url):
+                raise ValueError("эту ссылку открыть нельзя")
+            host = (urllib.parse.urlparse(url).hostname or "").lower()
+            if host.endswith(("spotify.com", "music.apple.com", "deezer.com")) or host.startswith("music.yandex."):
+                tracks = music_find(music_title_from_link(url))
+            else:
+                tracks = [{"url": url, "title": "", "artist": "", "duration": 0}]
+        else:
+            tracks = music_find(query)
+    except Exception as e:
+        bot.edit_message_text(f"Не получилось найти: {short_err(e)}", message.chat.id, msg.message_id)
         return
     if not tracks:
         bot.edit_message_text("Ничего не нашлось. Попробуй другое название или имя артиста.",
